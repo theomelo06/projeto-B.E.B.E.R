@@ -1,358 +1,109 @@
-const formulario = document.getElementById("receitaForm");
-const botao = document.getElementById("preparar");
-const status = document.getElementById("status");
-const liberar = document.getElementById("liberarPedido");
-
-const agua = document.getElementById("agua");
-const whey = document.getElementById("whey");
-const leite = document.getElementById("leiteNinho");
-
-const seletor = document.getElementById("predefinicao");
-const resumo = document.getElementById("resumoReceita");
-
-let receitas = [];
-let online = false;
-let ocupada = true;
-let enviando = false;
+const form = document.getElementById('receitaForm');
+const botao = document.getElementById('preparar');
+const status = document.getElementById('status');
+const agua = document.getElementById('agua');
+const whey = document.getElementById('whey');
+const leite = document.getElementById('leiteNinho');
+const seletor = document.getElementById('predefinicao');
+const resumo = document.getElementById('resumoReceita');
+const saldo = document.getElementById('estoqueResumo');
+const antigoLiberar = document.getElementById('liberarPedido');
+if (antigoLiberar) antigoLiberar.remove(); // A reconciliação agora exige administrador e registro no banco.
+let receitas = [], estoque = [], online = false, bloqueada = true, enviando = false;
 let geracao = 0;
-let mensagemLocal = "";
-
-let incerto = sessionStorage.getItem("beber.pedidoIncerto");
-
-function mostrar(mensagem, tipo = "") {
-  status.textContent = mensagem;
-  status.dataset.tipo = tipo;
+let incerto = sessionStorage.getItem('beber.pedidoIncerto');
+function mostrar(texto, tipo = '') { status.textContent = texto; status.dataset.tipo = tipo; }
+function uuid() {
+  const b = crypto.getRandomValues(new Uint8Array(16)); b[6] = (b[6] & 15) | 64; b[8] = (b[8] & 63) | 128;
+  const h = [...b].map(n => n.toString(16).padStart(2, '0')).join('');
+  return `${h.slice(0,8)}-${h.slice(8,12)}-${h.slice(12,16)}-${h.slice(16,20)}-${h.slice(20)}`;
 }
-
+function selecionada() {
+  return receitas.find(r => r.id === Number(seletor.value)) ?? {
+    wheyGramas: whey.valueAsNumber, aguaMl: agua.valueAsNumber, leiteNinhoGramas: leite.valueAsNumber,
+    sabor: Number(form.querySelector('input[name="sabor"]:checked').value)
+  };
+}
+function temEstoque() {
+  if (estoque.length !== 7) return false;
+  const r = selecionada();
+  return [[r.sabor, r.wheyGramas], [6, r.leiteNinhoGramas], [7, r.aguaMl]]
+    .every(([id, quantidade]) => quantidade === 0 || (estoque.find(e => e.id === id)?.quantidade ?? 0) >= quantidade);
+}
 function controles() {
-  botao.disabled =
-    enviando || !online || ocupada || Boolean(incerto);
-
-  botao.textContent = enviando
-    ? "Enviando..."
-    : !online
-      ? "Máquina indisponível"
-      : incerto
-        ? "Verificando pedido..."
-        : ocupada
-          ? "Preparo em andamento..."
-          : "Preparar bebida →";
-
-  liberar.hidden = !(
-    incerto && online && !ocupada && !enviando
-  );
+  const suficiente = temEstoque();
+  botao.disabled = enviando || !online || bloqueada || Boolean(incerto) || !suficiente;
+  botao.textContent = enviando ? 'Enviando pedido...' : !online ? 'Máquina indisponível' :
+    bloqueada || incerto ? 'Aguardando liberação da máquina' : !suficiente ? 'Estoque insuficiente' : 'Preparar bebida →';
 }
-
-function limparIncerto() {
-  incerto = null;
-  sessionStorage.removeItem("beber.pedidoIncerto");
-}
-
 function limites() {
   if (Number(seletor.value) !== 0) return;
-
-  const volume = agua.valueAsNumber;
-
-  if (
-    Number.isInteger(volume) &&
-    volume >= 100 &&
-    volume <= 500
-  ) {
-    whey.max = Math.min(30, Math.floor(volume / 10));
-    leite.max = Math.floor(volume / 5);
+  const ml = agua.valueAsNumber;
+  if (Number.isInteger(ml) && ml >= 100 && ml <= 500) {
+    whey.max = Math.min(30, Math.floor(ml / 10)); leite.max = Math.floor(ml / 5);
   }
 }
-
-// Funciona também ao acessar o site por HTTP no IP local.
-function gerarId() {
-  const bytes = crypto.getRandomValues(new Uint8Array(16));
-
-  bytes[6] = (bytes[6] & 15) | 64;
-  bytes[8] = (bytes[8] & 63) | 128;
-
-  const texto = [...bytes]
-    .map(numero => numero.toString(16).padStart(2, "0"))
-    .join("");
-
-  return [
-    texto.slice(0, 8),
-    texto.slice(8, 12),
-    texto.slice(12, 16),
-    texto.slice(16, 20),
-    texto.slice(20)
-  ].join("-");
-}
-
-function aplicarEstado(estado) {
-  if (typeof estado.ocupada !== "boolean") {
-    throw new Error("Status incompatível da máquina.");
-  }
-
-  online = true;
-  ocupada = estado.ocupada;
-
-  if (incerto && estado.pedidoId === incerto) {
-    limparIncerto();
-    mensagemLocal = "";
-  }
-
-  if (incerto) {
-    mostrar(
-      "Não foi possível confirmar o último pedido. Confira a máquina antes de liberar outro envio.",
-      "erro"
-    );
-  } else if (mensagemLocal && !ocupada) {
-    mostrar(mensagemLocal, "erro");
-  } else {
-    const origem = estado.origem === "botao"
-      ? " Pedido feito no botão físico."
-      : "";
-
-    mostrar(
-      (estado.mensagem ?? estado.estado) + origem,
-      estado.estado === "erro"
-        ? "erro"
-        : estado.estado === "finalizado"
-          ? "sucesso"
-          : ""
-    );
-  }
-
+function escolher() {
+  const id = Number(seletor.value), r = receitas.find(r => r.id === id);
+  [agua, whey, leite, ...form.querySelectorAll('input[name="sabor"]')].forEach(c => c.disabled = id !== 0);
+  if (r) {
+    agua.value = r.aguaMl; whey.value = r.wheyGramas; leite.value = r.leiteNinhoGramas;
+    form.querySelector(`input[name="sabor"][value="${r.sabor}"]`).checked = true;
+    resumo.textContent = `${r.nome}: ${r.wheyGramas} g de whey, ${r.leiteNinhoGramas} g de Ninho e ${r.aguaMl} mL de água.`;
+  } else { resumo.textContent = 'Ajuste os ingredientes abaixo.'; limites(); }
   controles();
 }
-
-async function consultar() {
-  if (enviando) return;
-
-  const geracaoConsulta = geracao;
-  const controller = new AbortController();
-
-  const timer = setTimeout(
-    () => controller.abort(),
-    7000
-  );
-
-  try {
-    const resposta = await fetch("/api/maquina/status", {
-      cache: "no-store",
-      signal: controller.signal
-    });
-
-    const resultado = await resposta.json();
-
-    if (!resposta.ok) {
-      throw new Error(
-        resultado.mensagem ?? "Falha ao consultar a máquina."
-      );
-    }
-
-    // Ignora consultas iniciadas antes de um novo envio.
-    if (!enviando && geracaoConsulta === geracao) {
-      aplicarEstado(resultado);
-    }
-  } catch (erro) {
-    if (!enviando && geracaoConsulta === geracao) {
-      online = false;
-
-      mostrar(
-        erro.name === "AbortError"
-          ? "Sem resposta. Estado da máquina desconhecido."
-          : erro.message,
-        "erro"
-      );
-
-      controles();
-    }
-  } finally {
-    clearTimeout(timer);
-  }
+async function json(url, options = {}) {
+  const r = await fetch(url, { ...options, signal: AbortSignal.timeout(20000), cache: 'no-store' });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) { const e = new Error(data.mensagem ?? `Falha HTTP ${r.status}`); e.status = r.status; throw e; }
+  return data;
 }
-
 async function acompanhar() {
-  await consultar();
-  setTimeout(acompanhar, 1000);
-}
-
-function selecionarReceita() {
-  const id = Number(seletor.value);
-  const receita = receitas.find(item => item.id === id);
-
-  const campos = [
-    agua,
-    whey,
-    leite,
-    ...formulario.querySelectorAll('input[name="sabor"]')
-  ];
-
-  campos.forEach(campo => {
-    campo.disabled = id !== 0;
-  });
-
-  if (receita) {
-    agua.value = receita.aguaMl;
-    whey.value = receita.wheyGramas;
-    leite.value = receita.leiteNinhoGramas;
-
-    formulario.querySelector(
-      `input[name="sabor"][value="${receita.sabor}"]`
-    ).checked = true;
-
-    resumo.textContent =
-      `${receita.nome}: ${receita.wheyGramas} g de whey, ` +
-      `${receita.leiteNinhoGramas} g de Ninho e ` +
-      `${receita.aguaMl} mL de água. ` +
-      `Mesma receita do botão ${receita.id}.`;
-  } else {
-    resumo.textContent =
-      "Ajuste os ingredientes e confira os limites da receita personalizada.";
-
-    limites();
-  }
-
-  mensagemLocal = "";
-}
-
-async function carregarReceitas() {
-  try {
-    const resposta = await fetch("/api/receitas-predefinidas");
-
-    if (!resposta.ok) {
-      throw new Error("Falha ao carregar receitas predefinidas.");
-    }
-
-    receitas = await resposta.json();
-
-    if (!Array.isArray(receitas)) {
-      throw new Error("Catálogo de receitas inválido.");
-    }
-
-    for (const receita of receitas) {
-      const option = document.createElement("option");
-
-      option.value = receita.id;
-      option.textContent = receita.nome;
-
-      seletor.append(option);
-    }
-  } catch (erro) {
-    resumo.textContent =
-      `${erro.message} Recarregue a página para tentar novamente.`;
-  }
-}
-
-formulario.addEventListener("submit", async evento => {
-  evento.preventDefault();
-  limites();
-
-  if (botao.disabled || !formulario.reportValidity()) {
-    return;
-  }
-
-  const predefinicao = Number(seletor.value);
-  const pedidoId = gerarId();
-
-  const url = predefinicao === 0
-    ? "/api/receita-personalizada"
-    : `/api/receitas-predefinidas/${predefinicao}/pedidos`;
-
-  const pedido = predefinicao === 0
-    ? {
-        pedidoId,
-        wheyGramas: whey.valueAsNumber,
-        aguaMl: agua.valueAsNumber,
-        leiteNinhoGramas: leite.valueAsNumber,
-        sabor: Number(
-          formulario.querySelector(
-            'input[name="sabor"]:checked'
-          ).value
-        )
+  const versao = geracao;
+  if (!enviando) {
+    try {
+      const [s, itens] = await Promise.all([json('/api/maquina/status'), json('/api/estoque')]);
+      if (!enviando && versao === geracao) {
+        online = true; bloqueada = s.bloqueada || s.ocupada || s.sincronizacaoPendente;
+        estoque = itens;
+        saldo.textContent = 'Estoque estimado — ' + itens.map(i => `${i.nome}: ${Number(i.quantidade).toLocaleString('pt-BR')} ${i.unidade}`).join(' · ');
+        if (incerto && s.pedidoId === incerto) { sessionStorage.removeItem('beber.pedidoIncerto'); incerto = null; }
+        mostrar(incerto ? 'Pedido sem confirmação. Solicite conferência na administração.' :
+          s.motivoBloqueio ?? s.mensagem, s.estado === 'erro' || s.estado === 'indeterminado' ? 'erro' : s.estado === 'finalizado' ? 'sucesso' : '');
       }
-    : { pedidoId };
-
-  geracao++;
-  enviando = true;
-  mensagemLocal = "";
-  incerto = pedidoId;
-
-  sessionStorage.setItem("beber.pedidoIncerto", pedidoId);
-
-  controles();
-  mostrar("Enviando pedido...");
-
-  const controller = new AbortController();
-
-  const timer = setTimeout(
-    () => controller.abort(),
-    12000
-  );
-
+    } catch (e) { if (!enviando && versao === geracao) { online = false; mostrar(e.message, 'erro'); } }
+    controles();
+  }
+  setTimeout(acompanhar, 2000);
+}
+form.addEventListener('submit', async e => {
+  e.preventDefault(); limites(); if (botao.disabled || !form.reportValidity()) return;
+  const id = uuid(), predef = Number(seletor.value);
+  const r = selecionada();
+  const payload = predef ? { pedidoId: id } : {
+    pedidoId: id, wheyGramas: r.wheyGramas, aguaMl: r.aguaMl, leiteNinhoGramas: r.leiteNinhoGramas, sabor: r.sabor
+  };
+  incerto = id; sessionStorage.setItem('beber.pedidoIncerto', id);
+  enviando = true; geracao++; controles(); mostrar('Enviando. O estoque só será descontado ao finalizar.');
   try {
-    const resposta = await fetch(url, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify(pedido),
-      signal: controller.signal
+    const s = await json(predef ? `/api/receitas-predefinidas/${predef}/pedidos` : '/api/receita-personalizada', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
     });
-
-    const resultado = await resposta.json().catch(() => null);
-
-    if (!resposta.ok) {
-      if (
-        resposta.status === 400 ||
-        resposta.status === 409 ||
-        resultado?.podeTerSidoAceito === false
-      ) {
-        limparIncerto();
-      }
-
-      throw new Error(
-        resultado?.mensagem ??
-        `Erro HTTP ${resposta.status}.`
-      );
-    }
-
-    if (resultado?.pedidoId !== pedidoId) {
-      throw new Error("Confirmação incompatível com o pedido.");
-    }
-
-    aplicarEstado(resultado);
+    if (s.pedidoId !== id) throw new Error('Confirmação incompatível. Consulte a administração.');
+    incerto = null; sessionStorage.removeItem('beber.pedidoIncerto'); bloqueada = true;
+    mostrar(s.mensagem ?? 'Pedido registrado. Aguardando conclusão da ESP.');
   } catch (erro) {
-    mensagemLocal = erro.name === "AbortError"
-      ? "Envio sem confirmação. Não reenvie: verificando a máquina."
-      : erro.message;
-
-    mostrar(mensagemLocal, "erro");
-  } finally {
-    clearTimeout(timer);
-    enviando = false;
-    controles();
-  }
+    if (erro.status === 400 || erro.status === 409) { incerto = null; sessionStorage.removeItem('beber.pedidoIncerto'); }
+    mostrar(erro.message, 'erro');
+  } finally { enviando = false; controles(); }
 });
-
-liberar.addEventListener("click", () => {
-  if (!online || ocupada || enviando) return;
-
-  const confirmou = confirm(
-    "Você conferiu fisicamente a máquina e confirma que não há preparo em andamento?"
-  );
-
-  if (confirmou) {
-    limparIncerto();
-    mensagemLocal = "";
-    controles();
-  }
-});
-
-agua.addEventListener("input", limites);
-seletor.addEventListener("change", selecionarReceita);
-
-formulario.addEventListener("input", () => {
-  mensagemLocal = "";
-});
-
-limites();
-controles();
-carregarReceitas();
-acompanhar();
+form.addEventListener('input', () => { limites(); controles(); });
+seletor.addEventListener('change', escolher);
+(async () => {
+  try {
+    receitas = await json('/api/receitas-predefinidas');
+    for (const r of receitas) { const o = document.createElement('option'); o.value = r.id; o.textContent = r.nome; seletor.append(o); }
+  } catch (e) { resumo.textContent = e.message; }
+  escolher(); acompanhar();
+})();

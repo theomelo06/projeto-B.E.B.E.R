@@ -1,346 +1,104 @@
-using BEBER.Api;
 using BEBER.Api.Classes;
+using BEBER.Api.Estoque;
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Authentication.Cookies;
+using Microsoft.AspNetCore.Identity;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.Extensions.FileProviders;
-using System.Net.Http.Json;
-using System.Text;
-using System.Text.Json;
+using MySqlConnector;
+using System.Security.Claims;
+using System.Threading.RateLimiting;
 
-var builder = WebApplication.CreateBuilder(args);
+var builder=WebApplication.CreateBuilder(args);
+var conexao=builder.Configuration.GetConnectionString("BEBER")
+    ?? throw new InvalidOperationException("Configure ConnectionStrings:BEBER (consulte README-ESTOQUE.md).");
+var usuario=builder.Configuration["Admin:Usuario"]??"admin";
+var senhaHash=builder.Configuration["Admin:SenhaHash"];
+var senha=builder.Configuration["Admin:Senha"];
+if(string.IsNullOrWhiteSpace(senhaHash) && (senha is null || senha.Length<12))
+    throw new InvalidOperationException("Configure Admin:Senha com ao menos 12 caracteres ou Admin:SenhaHash.");
+var hasher=new PasswordHasher<string>();
+senhaHash ??= hasher.HashPassword(usuario,senha!);
 
-builder.Services.AddCors(options =>
-{
-    options.AddPolicy("FrontLocal", policy =>
-    {
-        policy
-            .WithOrigins(
-                "http://127.0.0.1:5500",
-                "http://localhost:5500"
-            )
-            .AllowAnyHeader()
-            .AllowAnyMethod();
-    });
+var connectionOptions=new MySqlConnectionStringBuilder(conexao) { GuidFormat=MySqlGuidFormat.None, DefaultCommandTimeout=5 };
+builder.Services.AddSingleton(new MySqlDataSourceBuilder(connectionOptions.ConnectionString).Build());
+builder.Services.AddSingleton<EstoqueRepository>();
+builder.Services.AddSingleton<MaquinaService>();
+builder.Services.AddHostedService<SincronizacaoWorker>();
+builder.Services.AddHttpClient("Esp32",c=> {
+    c.BaseAddress=new Uri(builder.Configuration["Esp32:BaseUrl"]??throw new InvalidOperationException("Configure Esp32:BaseUrl."));
+    c.Timeout=TimeSpan.FromSeconds(5);
+    var chave=builder.Configuration["Esp32:Chave"];
+    if(string.IsNullOrWhiteSpace(chave) || chave.Length<24) throw new InvalidOperationException("Configure Esp32:Chave com ao menos 24 caracteres, igual à da ESP.");
+    c.DefaultRequestHeaders.Add("X-BEBER-Key",chave);
 });
-
-builder.Services.AddHttpClient("Esp32", client =>
-{
-    var endereco = builder.Configuration["Esp32:BaseUrl"]
-        ?? throw new InvalidOperationException(
-            "Configure Esp32:BaseUrl no appsettings.json."
-        );
-
-    client.BaseAddress = new Uri(endereco);
-    client.Timeout = TimeSpan.FromSeconds(5);
+builder.Services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationScheme).AddCookie(o=> {
+    o.Cookie.Name="BEBER.Admin"; o.Cookie.HttpOnly=true; o.Cookie.SameSite=SameSiteMode.Strict;
+    o.Cookie.SecurePolicy=CookieSecurePolicy.SameAsRequest;
+    o.ExpireTimeSpan=TimeSpan.FromHours(2); o.SlidingExpiration=false;
+    o.Events.OnRedirectToLogin=c=>{c.Response.StatusCode=401;return Task.CompletedTask;};
+    o.Events.OnRedirectToAccessDenied=c=>{c.Response.StatusCode=403;return Task.CompletedTask;};
 });
-
-var app = builder.Build();
-
-var pastaFront = Path.GetFullPath(
-    Path.Combine(
-        app.Environment.ContentRootPath,
-        "..",
-        "BEBER-front"
-    )
-);
-
-app.UseFileServer(new FileServerOptions
-{
-    FileProvider = new PhysicalFileProvider(pastaFront),
-    EnableDefaultFiles = true,
-    EnableDirectoryBrowsing = false
+builder.Services.AddAuthorization();
+builder.Services.AddRateLimiter(o=> {
+    o.RejectionStatusCode=429;
+    o.AddPolicy("login",context=>RateLimitPartition.GetFixedWindowLimiter(
+        context.Connection.RemoteIpAddress?.ToString()??"local",
+        _=>new FixedWindowRateLimiterOptions { PermitLimit=5,Window=TimeSpan.FromMinutes(1),QueueLimit=0 }));
 });
-
-app.UseCors("FrontLocal");
-
-// Confirma apenas que a API está funcionando.
-app.MapGet("/api/status", () => Results.Ok(new
-{
-    mensagem = "BEBER API está funcionando."
-}));
-
-app.MapGet("/api/receitas-predefinidas", () =>
-    Results.Ok(ReceitasPredefinidas.Todas)
-);
-
-// Consulta a situação real da ESP.
-app.MapGet(
-    "/api/maquina/status",
-    async (IHttpClientFactory factory) =>
-    {
-        try
-        {
-            var estado = await Consultar(
-                factory.CreateClient("Esp32")
-            );
-
-            return Results.Ok(estado);
-        }
-        catch (TaskCanceledException)
-        {
-            return Falha(
-                504,
-                "A ESP não respondeu a tempo. Estado desconhecido."
-            );
-        }
-        catch (HttpRequestException)
-        {
-            return Falha(
-                503,
-                "ESP indisponível. Confira a rede e o IP."
-            );
-        }
-        catch (JsonException)
-        {
-            return Falha(
-                502,
-                "Status incompatível. Confira o firmware da ESP."
-            );
-        }
+var app=builder.Build();
+app.Use(async (ctx,next)=> {
+    ctx.Response.Headers.CacheControl="no-store";
+    ctx.Response.Headers["X-Content-Type-Options"]="nosniff";
+    ctx.Response.Headers["Content-Security-Policy"]="default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+    // Header não simples + ausência de CORS e SameSite: operações administrativas protegidas de CSRF.
+    if(ctx.Request.Path.StartsWithSegments("/api/admin") && ctx.Request.Method!="GET" &&
+       ctx.Request.Headers["X-BEBER-Client"]!="admin") {
+        ctx.Response.StatusCode=403; await ctx.Response.WriteAsJsonAsync(new {mensagem="Requisição administrativa inválida."}); return;
     }
-);
-
-app.MapPost(
-    "/api/receita-personalizada",
-    async (
-        ReceitaRequest request,
-        IHttpClientFactory factory
-    ) =>
-    {
-        var receita = new ReceitaPersonalizadaRequest(
-            request.WheyGramas,
-            request.AguaMl,
-            request.LeiteNinhoGramas,
-            request.Sabor
-        );
-
-        try
-        {
-            receita.Confere();
-        }
-        catch (ArgumentException erro)
-        {
-            return Falha(400, erro.Message);
-        }
-
-        if (!Guid.TryParseExact(
-            request.PedidoId,
-            "D",
-            out var id
-        ))
-        {
-            return Falha(400, "Identificador de pedido inválido.");
-        }
-
-        var pedido = new
-        {
-            pedidoId = id.ToString(),
-            wheyGramas = receita.WheyGramas,
-            aguaMl = receita.AguaMl,
-            leiteNinhoGramas = receita.LeiteNinhoGramas,
-            sabor = (int)receita.Sabor
-        };
-
-        return await Enviar(
-            factory.CreateClient("Esp32"),
-            pedido,
-            id.ToString()
-        );
+    try { await next(); }
+    catch(RegraException e) { ctx.Response.StatusCode=e.Status; await ctx.Response.WriteAsJsonAsync(new {mensagem=e.Message,podeTerSidoAceito=true}); }
+    catch(Exception e) when(e is HttpRequestException or TaskCanceledException or System.Text.Json.JsonException or MySqlException) {
+        app.Logger.LogWarning("Operação indisponível: {Tipo}",e.GetType().Name);
+        ctx.Response.StatusCode=503;
+        await ctx.Response.WriteAsJsonAsync(new {mensagem="Não foi possível confirmar a operação. Confira a conexão com MySQL/ESP e consulte o pedido antes de reenviar.",podeTerSidoAceito=true});
     }
-);
-
-app.MapPost(
-    "/api/receitas-predefinidas/{receitaId:int}/pedidos",
-    async (
-        int receitaId,
-        PedidoPredefinido request,
-        IHttpClientFactory factory
-    ) =>
-    {
-        if (!ReceitasPredefinidas.Todas.Any(
-            receita => receita.Id == receitaId
-        ))
-        {
-            return Falha(400, "Receita predefinida inexistente.");
-        }
-
-        if (!Guid.TryParseExact(
-            request.PedidoId,
-            "D",
-            out var id
-        ))
-        {
-            return Falha(400, "Identificador de pedido inválido.");
-        }
-
-        // A ESP usa as quantidades da rotina do botão.
-        var pedido = new
-        {
-            pedidoId = id.ToString(),
-            predefinicao = receitaId
-        };
-
-        return await Enviar(
-            factory.CreateClient("Esp32"),
-            pedido,
-            id.ToString()
-        );
-    }
-);
-
+});
+app.UseRateLimiter(); app.UseAuthentication(); app.UseAuthorization();
+var front=Path.GetFullPath(Path.Combine(app.Environment.ContentRootPath,"..","BEBER-front"));
+app.MapGet("/admin",()=>Results.Redirect("/admin.html"));
+app.UseFileServer(new FileServerOptions { FileProvider=new PhysicalFileProvider(front),EnableDefaultFiles=true });
+app.MapGet("/api/status",()=>Results.Ok(new {mensagem="BEBER API está funcionando."}));
+app.MapGet("/api/receitas-predefinidas",()=>Results.Ok(ReceitasPredefinidas.Todas));
+app.MapGet("/api/estoque",async(EstoqueRepository repo)=>Results.Ok(await repo.ListarAsync()));
+app.MapGet("/api/maquina/status",async(MaquinaService maquina)=>Results.Ok(await maquina.StatusAsync()));
+app.MapPost("/api/receita-personalizada",async(ReceitaRequest r,MaquinaService maquina)=> {
+    var receita=new ReceitaPersonalizadaRequest(r.WheyGramas,r.AguaMl,r.LeiteNinhoGramas,r.Sabor);
+    try { receita.Confere(); } catch(ArgumentException e) { return Results.BadRequest(new {mensagem=e.Message,podeTerSidoAceito=false}); }
+    if(!Guid.TryParseExact(r.PedidoId,"D",out var id)) return Results.BadRequest(new {mensagem="Identificador inválido.",podeTerSidoAceito=false});
+    return Results.Json(await maquina.EnviarAsync(id.ToString(),new(r.WheyGramas,r.AguaMl,r.LeiteNinhoGramas,(int)r.Sabor)),statusCode:202);
+});
+app.MapPost("/api/receitas-predefinidas/{id:int}/pedidos",async(int id,PedidoPredefinido r,MaquinaService maquina)=> {
+    if(!Guid.TryParseExact(r.PedidoId,"D",out var uuid)) return Results.BadRequest(new {mensagem="Identificador inválido.",podeTerSidoAceito=false});
+    return Results.Json(await maquina.EnviarAsync(uuid.ToString(),Receita.Predefinida(id)),statusCode:202);
+});
+app.MapPost("/api/admin/login",async(LoginRequest r,HttpContext ctx)=> {
+    if(r.Usuario!=usuario || string.IsNullOrEmpty(r.Senha) || r.Senha.Length>256 || hasher.VerifyHashedPassword(usuario,senhaHash,r.Senha)==PasswordVerificationResult.Failed)
+        return Results.Json(new {mensagem="Usuário ou senha incorretos."},statusCode:401);
+    var identity=new ClaimsIdentity(new[]{new Claim(ClaimTypes.Name,usuario)},CookieAuthenticationDefaults.AuthenticationScheme);
+    await ctx.SignInAsync(CookieAuthenticationDefaults.AuthenticationScheme,new ClaimsPrincipal(identity));
+    return Results.Ok(new {usuario});
+}).RequireRateLimiting("login");
+var admin=app.MapGroup("/api/admin").RequireAuthorization();
+admin.MapGet("/sessao",(HttpContext ctx)=>Results.Ok(new {usuario=ctx.User.Identity!.Name}));
+admin.MapPost("/logout",async(HttpContext ctx)=> {await ctx.SignOutAsync();return Results.Ok();});
+admin.MapGet("/estoque",async(EstoqueRepository r)=>Results.Ok(await r.ListarAsync()));
+admin.MapGet("/pedidos",async(EstoqueRepository r)=>Results.Ok(await r.PedidosAsync()));
+admin.MapGet("/movimentacoes",async(EstoqueRepository r)=>Results.Ok(await r.MovimentosAsync()));
+admin.MapPost("/reservatorios/{id:int}/ajustar",async(int id,AjusteRequest r,MaquinaService maquina,HttpContext ctx)=> {
+    await maquina.AjustarAsync(id,r,ctx.User.Identity!.Name!);return Results.Ok(new {mensagem="Estoque atualizado e movimentação registrada."});
+});
+admin.MapPost("/pedidos/{id}/encerrar-sem-baixa",async(string id,EncerrarRequest r,MaquinaService maquina)=> {
+    await maquina.EncerrarAsync(id,r.Motivo);return Results.Ok(new {mensagem="Pedido encerrado sem consumo automático. Confira perdas e registre ajuste manual, se necessário."});
+});
 app.Run();
-
-static IResult Falha(
-    int codigo,
-    string mensagem,
-    bool podeTerSidoAceito = false
-)
-{
-    return Results.Json(
-        new { mensagem, podeTerSidoAceito },
-        statusCode: codigo
-    );
-}
-
-static bool EstadoValido(EstadoMaquina? estado)
-{
-    return estado?.Ocupada is not null &&
-        estado.Estado is
-            "ocioso" or
-            "recebido" or
-            "preparando" or
-            "finalizado" or
-            "erro";
-}
-
-static async Task<EstadoMaquina> Consultar(HttpClient cliente)
-{
-    using var resposta = await cliente.GetAsync("api/status");
-
-    resposta.EnsureSuccessStatusCode();
-
-    var estado = await resposta.Content
-        .ReadFromJsonAsync<EstadoMaquina>();
-
-    if (!EstadoValido(estado))
-    {
-        throw new JsonException("Status incompatível.");
-    }
-
-    return estado!;
-}
-
-static async Task<IResult> Enviar(
-    HttpClient cliente,
-    object pedido,
-    string id
-)
-{
-    bool iniciouEnvio = false;
-
-    try
-    {
-        var atual = await Consultar(cliente);
-
-        if (atual.Ocupada == true && atual.PedidoId != id)
-        {
-            return Falha(409, "A máquina já está ocupada.");
-        }
-
-        using var conteudo = new StringContent(
-            JsonSerializer.Serialize(pedido),
-            Encoding.UTF8,
-            "application/json"
-        );
-
-        iniciouEnvio = true;
-
-        using var resposta = await cliente.PostAsync(
-            "api/pedidos",
-            conteudo
-        );
-
-        var texto = await resposta.Content.ReadAsStringAsync();
-
-        var options = new JsonSerializerOptions(
-            JsonSerializerDefaults.Web
-        );
-
-        if (!resposta.IsSuccessStatusCode)
-        {
-            var erro = JsonSerializer.Deserialize<ErroEsp>(
-                texto,
-                options
-            );
-
-            int codigo = (int)resposta.StatusCode;
-
-            return Falha(
-                codigo is 400 or 409 ? codigo : 502,
-                erro?.Mensagem ?? "A ESP recusou o pedido.",
-                codigo is not (400 or 409)
-            );
-        }
-
-        var retorno = JsonSerializer.Deserialize<EstadoMaquina>(
-            texto,
-            options
-        );
-
-        if (!EstadoValido(retorno) || retorno!.PedidoId != id)
-        {
-            return Falha(
-                502,
-                "Confirmação inesperada. Confira a máquina antes de reenviar.",
-                true
-            );
-        }
-
-        return Results.Json(
-            retorno,
-            statusCode: (int)resposta.StatusCode
-        );
-    }
-    catch (TaskCanceledException)
-    {
-        return Falha(
-            504,
-            "A ESP não respondeu a tempo. Consulte o estado antes de reenviar.",
-            iniciouEnvio
-        );
-    }
-    catch (HttpRequestException)
-    {
-        return Falha(
-            503,
-            "Falha de comunicação com a ESP. Confira rede e IP.",
-            iniciouEnvio
-        );
-    }
-    catch (JsonException)
-    {
-        return Falha(
-            502,
-            "Resposta incompatível da ESP.",
-            iniciouEnvio
-        );
-    }
-}
-
-public record ReceitaRequest(
-    string? PedidoId,
-    int WheyGramas,
-    int AguaMl,
-    int LeiteNinhoGramas,
-    Sabores Sabor
-);
-
-public record PedidoPredefinido(string? PedidoId);
-
-public record EstadoMaquina(
-    string? PedidoId,
-    string? Origem,
-    string? Estado,
-    bool? Ocupada,
-    string? Mensagem
-);
-
-public record ErroEsp(string? Mensagem);
