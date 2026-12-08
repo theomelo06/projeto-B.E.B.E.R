@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>BEBER — Administração</title>
+  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="admin.css">
+  <script src="admin.js" defer></script>
+</head>
+<body>
+<main class="container admin-container">
+  <header class="cabecalho"><a href="/" class="marca">B.E.B.E.R<span>.</span></a><span class="etiqueta">Administração</span></header>
+  <section class="introducao"><p class="destaque">CONTROLE DA MÁQUINA</p><h1>Estoque e pedidos</h1><p>Quantidades estimadas pelas receitas. A baixa ocorre somente após a conclusão confirmada pela ESP.</p></section>
+  <p id="aviso" role="status" aria-live="polite"></p>
+  <form id="login" class="painel login">
+    <h2>Acesso do administrador</h2>
+    <label for="usuario">Usuário</label><input id="usuario" autocomplete="username" required maxlength="80">
+    <label for="senha">Senha</label><input id="senha" type="password" autocomplete="current-password" required maxlength="256">
+    <button type="submit">Entrar</button>
+  </form>
+  <div id="area" hidden>
+    <div class="toolbar"><p id="sessao"></p><button id="atualizar" type="button">Atualizar</button><button id="sair" type="button" class="secundario">Sair</button></div>
+    <section class="painel"><h2>Disponibilidade da máquina</h2><p id="maquina">Consultando...</p><p class="ajuda">Ajustes ficam bloqueados durante preparo ou reconciliação. Se houve consumo parcial, confira os recipientes e registre um ajuste.</p></section>
+    <section aria-labelledby="titulo-reservatorios"><h2 id="titulo-reservatorios">Reservatórios</h2><div id="reservatorios" class="reservatorios"></div></section>
+    <section class="painel"><h2>Últimos pedidos</h2><div class="tabela"><table><thead><tr><th>Pedido / origem</th><th>Receita</th><th>Estado</th><th>Baixa</th><th>Conferência</th></tr></thead><tbody id="pedidos"></tbody></table></div></section>
+    <section class="painel"><h2>Histórico de movimentações</h2><div class="tabela"><table><thead><tr><th>Data (UTC)</th><th>Reservatório</th><th>Operação</th><th>Variação</th><th>Saldo</th><th>Motivo / operador</th></tr></thead><tbody id="movimentos"></tbody></table></div></section>
+  </div>
+  <footer><a href="/">Voltar à tela de bebidas</a> · B.E.B.E.R · UTFPR</footer>
+</main>
+<template id="reservatorio-template">
+  <form class="painel reservatorio">
+    <h3></h3><p class="saldo"></p><progress max="100" value="0"></progress>
+    <label>Capacidade máxima <input name="capacidade" type="number" min="0.001" max="1000000" step="0.001" required></label>
+    <label>Operação <select name="acao"><option value="adicionar">Adicionar quantidade</option><option value="definir">Definir quantidade atual</option><option value="cheio">Marcar como cheio</option><option value="capacidade">Salvar só a capacidade</option></select></label>
+    <label>Quantidade <input name="quantidade" type="number" min="0" max="1000000" step="0.001" value="0"></label>
+    <label>Motivo <input name="motivo" maxlength="300" placeholder="Ex.: reabastecimento conferido" required></label>
+    <button type="submit">Aplicar alteração</button>
+  </form>
+</template>
+</body>
+</html>
